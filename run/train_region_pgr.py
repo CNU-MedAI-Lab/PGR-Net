@@ -1,113 +1,63 @@
 # -*- coding: utf-8 -*-
-# 删除了验证部分
-import time
-import os
-import math
 import argparse
-from glob import glob
-from collections import OrderedDict
+import copy
+import math
+import os
 import random
-import warnings
-from datetime import datetime
+from collections import OrderedDict
+from glob import glob
 
-import numpy as np
-from tqdm import tqdm
-
-from sklearn.model_selection import train_test_split
-# from sklearn.externals import joblib
 import joblib
-from skimage.io import imread
-
+import numpy as np
+import pandas as pd
 import torch
-import torch.nn as nn
+import torch.backends.cudnn as cudnn
 import torch.nn.functional as F
 import torch.optim as optim
+from tqdm import tqdm
 
-import torch.backends.cudnn as cudnn
-import torchvision
-
+from model.pgr_net import UNetRetNet, compute_gt_roi_targets
 from run.dataset import Dataset
+from utils import count_params
+from utils.metrics import dice_coef, iou_score
 from utils.str2bool import str2bool
-from utils import count_params, losses
-from utils.metrics import dice_coef, batch_iou, mean_iou, iou_score
-
-import pandas as pd
-# import unet
-# from models import unet
-from utils.metrics import dice_coef
-from model.pgr_net import UNetRetNet
-
-# arch_names = list(VSSM.__dict__.keys())
-
-loss_names = list(losses.__dict__.keys())
-loss_names.append('BCEWithLogitsLoss')
-
-device = "cuda" if torch.cuda.is_available() else "cpu"
 
 
 def parse_args():
     parser = argparse.ArgumentParser()
-
-    parser.add_argument('--name', default="Unet_MICCAI",
-                        help='model name: (default: arch+timestamp)')
-    parser.add_argument('--arch', '-a', metavar='ARCH', default='Unet',
-                        help='model architecture: ' +
-                             ' | '.join('UNet') +
-                             ' (default: NestedUNet)')
-    parser.add_argument('--deepsupervision', default=False, type=str2bool)  # Br20_flair_high_Enhance_WT
-    parser.add_argument('--Model', default="pgr",  # Brats20frq Br20high_Enhance  Br20_Some_high_Enhance_WT
-                        help='dataset name')
-    parser.add_argument('--input-channels', default=4, type=int,
-                        help='input channels')
-    parser.add_argument('--image-ext', default='png',
-                        help='image file extension')
-    parser.add_argument('--mask-ext', default='png',
-                        help='mask file extension')
-    parser.add_argument('--aug', default=False, type=str2bool)
-    parser.add_argument('--loss', default='BCEDiceLoss',
-                        choices=loss_names,
-                        help='loss: ' +
-                             ' | '.join(loss_names) +
-                             ' (default: BCEDiceLoss)')
-    parser.add_argument('--epochs', default=300, type=int, metavar='N',
-                        help='number of total epochs to run')  # 10000
-    parser.add_argument('--early-stop', default=50, type=int,
-                        metavar='N', help='early stopping (default: 20)')
-    parser.add_argument('--gpu_device', type=str, default='0',
-                        help='choose which GPU device you want to use')
-    parser.add_argument('-b', '--batch-size', default=24, type=int,
-                        metavar='N', help='mini-batch size (default: 16)')
-    parser.add_argument('--optimizer', default='Adam',
-                        choices=['Adam', 'SGD'],
-                        help='loss: ' +
-                             ' | '.join(['Adam', 'SGD']) +
-                             ' (default: Adam)')
-    parser.add_argument('--lr', '--learning-rate', default=3e-4, type=float,
-                        metavar='LR', help='initial learning rate')
-    parser.add_argument('--momentum', default=0.9, type=float,
-                        help='momentum')
-    parser.add_argument('--weight-decay', default=1e-4, type=float,
-                        help='weight decay')
-    parser.add_argument('--nesterov', default=False, type=str2bool,
-                        help='nesterov')
-
-    args = parser.parse_args()
-
-    return args
+    parser.add_argument('--Model', default='pgr', help='experiment / checkpoint folder name')
+    parser.add_argument('--data-root', default='/mnt/sdn/data/BraTS2023_new/', help='dataset root containing train/ and val/')
+    parser.add_argument('--roi-json', default='model/roi_candidates.json', help='ROI prior JSON path')
+    parser.add_argument('--input-channels', default=4, type=int)
+    parser.add_argument('--base-ch', default=32, type=int)
+    parser.add_argument('--dropout', default=0.1, type=float)
+    parser.add_argument('--deepsupervision', default=True, type=str2bool)
+    parser.add_argument('--aug', default=True, type=str2bool)
+    parser.add_argument('--epochs', default=75, type=int)
+    parser.add_argument('--warmup-epochs', default=4, type=int)
+    parser.add_argument('--early-stop', default=30, type=int)
+    parser.add_argument('-b', '--batch-size', default=24, type=int)
+    parser.add_argument('--optimizer', default='AdamW', choices=['AdamW', 'Adam', 'SGD'])
+    parser.add_argument('--lr', '--learning-rate', default=3e-4, type=float)
+    parser.add_argument('--min-lr', default=1e-6, type=float)
+    parser.add_argument('--weight-decay', default=1e-2, type=float)
+    parser.add_argument('--momentum', default=0.9, type=float)
+    parser.add_argument('--nesterov', default=False, type=str2bool)
+    parser.add_argument('--ema-decay', default=0.995, type=float)
+    parser.add_argument('--grad-clip', default=1.0, type=float)
+    parser.add_argument('--num-workers', default=4, type=int)
+    parser.add_argument('--seed', default=42, type=int)
+    parser.add_argument('--gpu_device', type=str, default='0')
+    parser.add_argument('--resume', action='store_true', help='resume weights from checkpoint/<Model>/modelbest.pth if present')
+    return parser.parse_args()
 
 
-# 计算平均值
-class AverageMeter(object):
-    """Computes and stores the average and current value"""
-
+class AverageMeter:
     def __init__(self):
         self.reset()
 
     def reset(self):
-        self.val = 0
-        self.avg = 0
-        self.sum = 0
-        self.count = 0
+        self.val = self.avg = self.sum = self.count = 0.0
 
     def update(self, val, n=1):
         self.val = val
@@ -116,321 +66,299 @@ class AverageMeter(object):
         self.avg = self.sum / self.count
 
 
-def adjust_learning_rate(optimizer, epoch, MAX_EPOCHES, INIT_LR, power=0.9):
-    for param_group in optimizer.param_groups:
-        param_group['lr'] = round(INIT_LR * np.power(1 - (epoch) / MAX_EPOCHES, power), 8)
+class ModelEMA:
+    def __init__(self, model: torch.nn.Module, decay: float = 0.995):
+        self.ema = copy.deepcopy(model).eval()
+        for p in self.ema.parameters():
+            p.requires_grad_(False)
+        self.decay = decay
+        self.updates = 0
+
+    @torch.no_grad()
+    def update(self, model: torch.nn.Module):
+        self.updates += 1
+        d = min(self.decay, (1.0 + self.updates) / (10.0 + self.updates))
+        msd = model.state_dict()
+        for k, v in self.ema.state_dict().items():
+            if v.dtype.is_floating_point:
+                v.mul_(d).add_(msd[k].detach(), alpha=1.0 - d)
+            else:
+                v.copy_(msd[k])
 
 
-def joint_loss(pred, mask):  # criterion==>joint_loss
-    weit = 1 + 5 * torch.abs(F.avg_pool2d(mask, kernel_size=31, stride=1, padding=15) - mask)
-    # wbce = F.binary_cross_entropy_with_logits(pred, mask, reduce='none')#reduction='mean'
-    wbce = F.binary_cross_entropy_with_logits(pred, mask, reduction='mean')  # reduction='mean'
+def compute_lr(epoch, max_epochs, init_lr, min_lr=1e-6, warmup_epochs=4):
+    if epoch < warmup_epochs:
+        return init_lr * float(epoch + 1) / float(max(1, warmup_epochs))
+    progress = float(epoch - warmup_epochs) / float(max(1, max_epochs - warmup_epochs))
+    return min_lr + 0.5 * (init_lr - min_lr) * (1.0 + math.cos(math.pi * progress))
+
+
+def single_scale_loss(pred, mask, cls_weights):
+    pred_f, mask_f = pred.float(), mask.float()
+    weit = 1.0 + 5.0 * torch.abs(F.avg_pool2d(mask_f, kernel_size=31, stride=1, padding=15) - mask_f)
+    wbce = F.binary_cross_entropy_with_logits(pred_f, mask_f, reduction='none')
     wbce = (weit * wbce).sum(dim=(2, 3)) / weit.sum(dim=(2, 3))
 
-    pred = torch.sigmoid(pred)
-    inter = ((pred * mask) * weit).sum(dim=(2, 3))
-    union = ((pred + mask) * weit).sum(dim=(2, 3))
-    wiou = 1 - (inter + 1) / (union - inter + 1)
-    return (wbce + wiou).mean()
+    prob = torch.sigmoid(pred_f)
+    inter_w = ((prob * mask_f) * weit).sum(dim=(2, 3))
+    union_w = ((prob + mask_f) * weit).sum(dim=(2, 3))
+    wiou = 1.0 - (inter_w + 1.0) / (union_w - inter_w + 1.0)
+
+    w = cls_weights.view(1, -1)
+    region_loss = ((wbce + wiou) * w).sum(dim=1) / w.sum()
+
+    inter_c = (prob * mask_f).sum(dim=(0, 2, 3))
+    denom_c = prob.sum(dim=(0, 2, 3)) + mask_f.sum(dim=(0, 2, 3))
+    soft_dice = 1.0 - (2.0 * inter_c + 1.0) / (denom_c + 1.0)
+    dice_loss = (soft_dice * cls_weights).sum() / cls_weights.sum()
+    return region_loss.mean() + 0.6 * dice_loss
 
 
-# 训练函数
-def train(args, train_loader, model, criterion, optimizer, epoch, scheduler=None):
-    losses = AverageMeter()
-    ious = AverageMeter()
+def sample_pos_soft_dice_loss(logits, tgt, cls_weights):
+    prob, tgt_f = torch.sigmoid(logits.float()), tgt.float()
+    inter = (prob * tgt_f).sum(dim=(2, 3))
+    p_sum, g_sum = prob.sum(dim=(2, 3)), tgt_f.sum(dim=(2, 3))
+    pos_mask = (g_sum > 0.5).float()
+    dice = (2.0 * inter + 1.0) / (p_sum + g_sum + 1.0)
+    cnt = pos_mask.sum(dim=0)
+    valid = cnt > 0
+    if not valid.any():
+        return torch.tensor(0.0, device=logits.device)
+    cls_loss = ((1.0 - dice) * pos_mask).sum(dim=0) / cnt.clamp(min=1.0)
+    w = cls_weights * valid.float()
+    return (cls_loss * w).sum() / w.sum().clamp(min=1e-6)
 
+
+def pgr_total_loss(outputs, tgt, cls_weights, model):
+    if isinstance(outputs, (tuple, list)):
+        main_out, aux2, aux3 = outputs
+        seg_loss = (
+            single_scale_loss(main_out, tgt, cls_weights)
+            + 0.30 * single_scale_loss(aux2, tgt, cls_weights)
+            + 0.15 * single_scale_loss(aux3, tgt, cls_weights)
+        )
+    else:
+        main_out = outputs
+        seg_loss = single_scale_loss(main_out, tgt, cls_weights)
+
+    pos_dice_l = sample_pos_soft_dice_loss(main_out, tgt, cls_weights)
+    prob = torch.sigmoid(main_out.float())
+    hier_l = F.relu(prob[:, 1] - prob[:, 0]).mean() + F.relu(prob[:, 2] - prob[:, 1]).mean()
+
+    gt_pres = (tgt.sum(dim=(2, 3)) > 0.5).float()
+    pres_l = (
+        0.50 * F.binary_cross_entropy_with_logits(model.last_presence_logits['fused'].float(), gt_pres)
+        + 0.25 * F.binary_cross_entropy_with_logits(model.last_presence_logits['bott'].float(), gt_pres)
+        + 0.15 * F.binary_cross_entropy_with_logits(model.last_presence_logits['e4'].float(), gt_pres)
+        + 0.10 * F.binary_cross_entropy_with_logits(model.last_presence_logits['e3'].float(), gt_pres)
+    )
+
+    has_wt = gt_pres[:, 0] > 0.5
+    if has_wt.any():
+        gt_roi = compute_gt_roi_targets(tgt[has_wt], model.roi_box_masks_160)
+        rl3 = F.binary_cross_entropy_with_logits(model.last_roi_logits['e3'][has_wt].float(), gt_roi)
+        rl4 = F.binary_cross_entropy_with_logits(model.last_roi_logits['e4'][has_wt].float(), gt_roi)
+        roi_l = 0.5 * (rl3 + rl4)
+    else:
+        roi_l = torch.tensor(0.0, device=tgt.device)
+
+    return seg_loss + 0.35 * pos_dice_l + 0.05 * hier_l + 0.15 * pres_l + 0.10 * roi_l
+
+
+def train(args, train_loader, model, ema, optimizer, cls_weights, epoch, device):
+    losses, ious = AverageMeter(), AverageMeter()
     model.train()
+    cur_lr = compute_lr(epoch, args.epochs, args.lr, min_lr=args.min_lr, warmup_epochs=args.warmup_epochs)
+    for pg in optimizer.param_groups:
+        pg['lr'] = cur_lr
 
-    for i, (input, target) in tqdm(enumerate(train_loader), total=len(train_loader)):
-        input = input.cuda()
-        target = target.cuda()
-        # 自适应调整学习率
-        adjust_learning_rate(optimizer, epoch, args.epochs, args.lr)
-        # compute output 将数据送入网络中计算输出
-        if args.deepsupervision:
-            outputs = model(input)
-            loss = 0
-            for output in outputs:
-                loss += joint_loss(output, target)
-            loss /= len(outputs)
-            iou = iou_score(outputs[-1], target)
-        else:
-            output = model(input)
-            loss = joint_loss(output, target)
-            iou = iou_score(output, target)
+    for inp, target in tqdm(train_loader, total=len(train_loader)):
+        inp = inp.to(device, non_blocking=True)
+        target = target.to(device, non_blocking=True)
 
+        optimizer.zero_grad(set_to_none=True)
+        outputs = model(inp)
+        loss = pgr_total_loss(outputs, target, cls_weights, model)
+        if not torch.isfinite(loss):
+            print('[WARN] non-finite loss skipped')
+            continue
 
-        losses.update(loss.item(), input.size(0))
-        ious.update(iou, input.size(0))
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=args.grad_clip)
+        optimizer.step()
+        ema.update(model)
 
-        # compute gradient and do optimizing step
-        optimizer.zero_grad()  # 清除上一次所求出的梯度
-        loss.backward()  # 误差反向传播
-        optimizer.step()  # 优化器开始工作
+        main_out = outputs[0] if isinstance(outputs, (tuple, list)) else outputs
+        with torch.no_grad():
+            iou = iou_score(main_out.detach().float(), target)
+        losses.update(loss.item(), inp.size(0))
+        ious.update(iou, inp.size(0))
 
-    log = OrderedDict([
-        ('loss', losses.avg),
-        ('iou', ious.avg),
-    ])
-    # 保存模型
-    if (epoch + 1) % 50 == 0:
-        torch.save(model.state_dict(), 'checkpoint/%s/' % args.Model + '%d.pth' % (epoch + 1))
-        print('[Saving Snapshot]', 'checkpoint/%s/' % args.Model + '%d.pth' % (epoch + 1))
-
-    return log
+    return OrderedDict([('lr', cur_lr), ('loss', losses.avg), ('iou', ious.avg)])
 
 
-# 验证
-def validate(args, val_loader, model, criterion, epoch: int):
-    losses = AverageMeter()
-    ious = AverageMeter()
-    # Dice accumulators for 3 classes
-    dice1_sum = 0.0
-    dice2_sum = 0.0
-    dice3_sum = 0.0
-    dice_count = 0
+@torch.no_grad()
+def validate(val_loader, val_case_indices, num_cases, model, cls_weights, device):
+    losses, ious = AverageMeter(), AverageMeter()
+    smooth = 1e-5
+    d_sum = np.zeros(3, dtype=np.float64)
+    vol_inter = np.zeros((num_cases, 3), dtype=np.float64)
+    vol_pred = np.zeros((num_cases, 3), dtype=np.float64)
+    vol_gt = np.zeros((num_cases, 3), dtype=np.float64)
+    n_tot = 0
+    idx_offset = 0
 
-    # switch to evaluate mode
     model.eval()
-    # toggle stage probe only on viz epochs to avoid extra compute
-    if hasattr(model, 'set_stage_probe'):
-        model.set_stage_probe(enabled=(epoch % 10 == 0), keep=8)
-    # clear previous ROI/stage caches so we only aggregate this epoch
-    if hasattr(model, 'pop_roi_debug'):
-        _ = model.pop_roi_debug()
-    if hasattr(model, 'pop_stage_probe'):
-        _ = model.pop_stage_probe()
+    for inp, target in tqdm(val_loader, total=len(val_loader)):
+        inp = inp.to(device, non_blocking=True)
+        target = target.to(device, non_blocking=True)
 
-    viz_input0 = None
-    viz_target0 = None
+        out = model(inp)
+        loss = single_scale_loss(out, target, cls_weights)
+        iou = iou_score(out.float(), target)
 
-    with torch.no_grad():
-        for i, (input, target) in tqdm(enumerate(val_loader), total=len(val_loader)):
-            input = input.cuda()
-            target = target.cuda()
+        pred = (torch.sigmoid(out.float()) > 0.5).float()
+        inter = (pred * target).sum(dim=(2, 3))
+        ps, gs = pred.sum(dim=(2, 3)), target.sum(dim=(2, 3))
+        dice = (2.0 * inter + smooth) / (ps + gs + smooth)
 
-            # stash first batch for epoch-wise ROI visualization every 10 epochs (from 0)
-            if viz_input0 is None and (epoch % 10 == 0):
-                viz_input0 = input.detach().clone()
-                viz_target0 = target.detach().clone()
+        bsz = inp.size(0)
+        d_sum += dice.cpu().numpy().sum(axis=0)
+        cids = val_case_indices[idx_offset : idx_offset + bsz]
+        np.add.at(vol_inter, cids, inter.cpu().numpy())
+        np.add.at(vol_pred, cids, ps.cpu().numpy())
+        np.add.at(vol_gt, cids, gs.cpu().numpy())
 
-            # compute output
-            if args.deepsupervision:
-                outputs = model(input)
-                loss = 0
-                for output in outputs:
-                    loss += joint_loss(output, target)
-                loss /= len(outputs)
-                iou = iou_score(outputs[-1], target)
-            else:
-                output = model(input)
-                loss = joint_loss(output, target)
-                iou = iou_score(output, target)
-                output = torch.sigmoid(output).data.cpu().numpy()
-                output[output > 0.5] = 1
-                output[output <= 0.5] = 0
-                tgt_np = target.detach().cpu().numpy()
-                for j in range(output.shape[0]):
-                    dice_1 = dice_coef(output[j, 0, :, :], tgt_np[j, 0, :, :])
-                    dice_2 = dice_coef(output[j, 1, :, :], tgt_np[j, 1, :, :])
-                    dice_3 = dice_coef(output[j, 2, :, :], tgt_np[j, 2, :, :])
-                    dice1_sum += float(dice_1)
-                    dice2_sum += float(dice_2)
-                    dice3_sum += float(dice_3)
-                dice_count += output.shape[0]
+        losses.update(loss.item(), bsz)
+        ious.update(iou, bsz)
+        n_tot += bsz
+        idx_offset += bsz
 
-            losses.update(loss.item(), input.size(0))
-            ious.update(iou, input.size(0))
-
-    dice1_avg = (dice1_sum / dice_count) if dice_count > 0 else 0.0
-    dice2_avg = (dice2_sum / dice_count) if dice_count > 0 else 0.0
-    dice3_avg = (dice3_sum / dice_count) if dice_count > 0 else 0.0
-    dice_mean = (dice1_avg + dice2_avg + dice3_avg) / 3.0
-    log = OrderedDict([
+    d1, d2, d3 = (d_sum / max(1, n_tot)).tolist()
+    vol_d = ((2.0 * vol_inter + smooth) / (vol_pred + vol_gt + smooth)).mean(axis=0)
+    return OrderedDict([
         ('loss', losses.avg),
         ('iou', ious.avg),
-        ('dice1', dice1_avg),
-        ('dice2', dice2_avg),
-        ('dice3', dice3_avg),
-        ('dice_mean', dice_mean),
+        ('dice1', d1),
+        ('dice2', d2),
+        ('dice3', d3),
+        ('dice_mean', (d1 + d2 + d3) / 3.0),
+        ('vol_mean', float(vol_d.mean())),
     ])
-
-    return log
-
-
-def text_save(filename, data):  # filename为写入CSV文件的路径，data为要写入数据列表.
-    file = open(filename, 'a')
-    for i in range(len(data)):
-        s = str(data[i]).replace('[', '').replace(']', '')  # 去除[],这两行按数据不同，可以选择
-        s = s.replace("'", '').replace(',', '') + '\n'  # 去除单引号，逗号，每行末尾追加换行符
-        file.write(s)
-    file.close()
-    print("保存文件成功")
 
 
 def main():
-    # 先定义一些常用变量
     args = parse_args()
-    # args.dataset = "datasets"
-    # root_path = '/mnt/sdc/ljc_cnu/MICCAI19_all'
-    root_path = '/mnt/sdn/data/BraTS2023_new/'
-    homology_use = 0
+    os.environ['CUDA_VISIBLE_DEVICES'] = args.gpu_device
+    device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
 
-    # 打印出所有的参数
-    print('Config -----')
-    for arg in vars(args):
-        print('%s: %s' % (arg, getattr(args, arg)))
-    print('------------')
-
-
-    with open(f'checkpoint/{args.Model}/args.txt', 'w') as f:
-        for arg in vars(args):
-            print('%s: %s' % (arg, getattr(args, arg)), file=f)
-
-    joblib.dump(args, f'checkpoint/{args.Model}/args.pkl')
-
-    # define loss function (criterion)
-    if args.loss == 'BCEWithLogitsLoss':
-        criterion = nn.BCEWithLogitsLoss().cuda()
-    else:
-        criterion = losses.__dict__[args.loss]().cuda()
-
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    torch.cuda.manual_seed_all(args.seed)
     cudnn.benchmark = True
 
-    # Data loading code
-    train_img_paths = glob(rf'{root_path}/train/Image/*')  # 原始切片路径
-    train_mask_paths = glob(rf'{root_path}/train/Mask/*')
-    train_mask_paths.sort()
-    train_img_paths.sort()
-    # print(len(img_paths))
+    ckpt_dir = f'checkpoint/{args.Model}'
+    os.makedirs(ckpt_dir, exist_ok=True)
 
-    # train_img_paths, val_img_paths, train_mask_paths, val_mask_paths = \
-    #     train_test_split(img_paths, mask_paths, test_size=0.1, random_state=41)
+    print('Config -----')
+    with open(f'{ckpt_dir}/args.txt', 'w') as f:
+        for arg in vars(args):
+            print(f'{arg}: {getattr(args, arg)}')
+            print(f'{arg}: {getattr(args, arg)}', file=f)
+    print('------------')
+    joblib.dump(args, f'{ckpt_dir}/args.pkl')
 
-    val_img_paths = glob(rf'{root_path}/val/Image/*')  # 原始切片路径
-    val_mask_paths = glob(rf'{root_path}/val/Mask/*')
-    val_mask_paths.sort()
-    val_img_paths.sort()
-    print("train_num:%s" % str(len(train_img_paths)))
-    #    print(train_img_paths)
-    print("val_num:%s" % str(len(val_img_paths)))
-    # print(val_img_paths)
-    # text_save('val20_img_paths.txt', val_img_paths)
-    # text_save('val20_mask_paths.txt', val_mask_paths)
+    train_img_paths = sorted(glob(f'{args.data_root}/train/Image/*'))
+    train_mask_paths = sorted(glob(f'{args.data_root}/train/Mask/*'))
+    val_img_paths = sorted(glob(f'{args.data_root}/val/Image/*'))
+    val_mask_paths = sorted(glob(f'{args.data_root}/val/Mask/*'))
+    print(f'train_num: {len(train_img_paths)} | val_num: {len(val_img_paths)}')
 
-    # create model
-    print("=> creating model %s" % args.arch)
-    # model = VSSM().cuda()
+    cids_str = [os.path.basename(p)[:-4].rsplit('_', 1)[0] for p in val_img_paths]
+    unique_cids = sorted(set(cids_str))
+    c2i = {c: i for i, c in enumerate(unique_cids)}
+    val_case_indices = np.array([c2i[c] for c in cids_str], dtype=np.int64)
+
     model = UNetRetNet(
         in_ch=args.input_channels,
         num_classes=3,
-        base_ch=32,
+        base_ch=args.base_ch,
         retention_heads=4,
         retention_dim=64,
-        retention_at='bottleneck',  # 并行插入点（保留原有 RetNet）
-        dropout=0.0,
+        retention_at='all',
+        dropout=args.dropout,
         retention_window=8,
-        retention_shift=0,  # 若想 Swin shift: 设为 8//2=4
-        ret_replace_at=[ 'enc4', 'bottleneck']  # 新增：把这些 block 的第2个卷积替换为 RetNet
+        retention_shift=4,
+        ret_replace_at=['enc3', 'enc4', 'bottleneck', 'dec4', 'dec3'],
+        roi_json_path=args.roi_json,
+        deep_supervision=args.deepsupervision,
     ).to(device)
+    print(f'Model params: {count_params(model):,} ({count_params(model)/1e6:.2f}M)')
 
-    # Enable ROI debug cache for metrics/visualization
-    if hasattr(model, 'set_roi_debug'):
-        model.set_roi_debug(True, keep=64)
+    best_ckpt = f'{ckpt_dir}/modelbest.pth'
+    if args.resume and os.path.exists(best_ckpt):
+        model.load_state_dict(torch.load(best_ckpt, map_location=device))
+        print(f'=> Resumed weights from {best_ckpt}')
 
-    model.load_state_dict(torch.load(f'checkpoint/{args.Model}/modelbest.pth'))
-    model.to(device)
+    ema = ModelEMA(model, decay=args.ema_decay)
+    cls_weights = torch.tensor([1.0, 1.3, 1.45], device=device, dtype=torch.float32)
 
-    # model.load_state_dict(torch.load('checkpoint/unet/Br20high_Enhance_Unet_woDS/modelbest.pth'))#checkpoint/%s/model_best.pth
-    # model.eval()
-    print(count_params(model))
-
-    # 选择设置优化器
-    if args.optimizer == 'Adam':
-        optimizer = optim.Adam(filter(lambda p: p.requires_grad, model.parameters()), lr=args.lr)
-    elif args.optimizer == 'SGD':
+    if args.optimizer == 'AdamW':
+        optimizer = optim.AdamW(filter(lambda p: p.requires_grad, model.parameters()), lr=args.lr, weight_decay=args.weight_decay)
+    elif args.optimizer == 'Adam':
+        optimizer = optim.Adam(filter(lambda p: p.requires_grad, model.parameters()), lr=args.lr, weight_decay=args.weight_decay)
+    else:
         optimizer = optim.SGD(filter(lambda p: p.requires_grad, model.parameters()), lr=args.lr,
                               momentum=args.momentum, weight_decay=args.weight_decay, nesterov=args.nesterov)
 
-    # 给训练集、验证集赋值
-    train_dataset = Dataset(args, train_img_paths, train_mask_paths, args.aug)
-    val_dataset = Dataset(args, val_img_paths, val_mask_paths)
-
-    # ################### only flair + t2 + seg WT
-    # train_dataset = SomeDataset(args, train_img_paths, train_mask_paths, args.aug)
-    # val_dataset = SomeDataset(args, val_img_paths, val_mask_paths)
-    # 数据读取接口
     train_loader = torch.utils.data.DataLoader(
-        train_dataset,
-        batch_size=args.batch_size,
-        shuffle=True,
-        pin_memory=True,
-        num_workers=0)
+        Dataset(args, train_img_paths, train_mask_paths, aug=args.aug),
+        batch_size=args.batch_size, shuffle=True, pin_memory=True, num_workers=args.num_workers,
+    )
     val_loader = torch.utils.data.DataLoader(
-        val_dataset,
-        batch_size=args.batch_size,
-        shuffle=False,
-        pin_memory=True,
-        num_workers=0)
+        Dataset(args, val_img_paths, val_mask_paths, aug=False),
+        batch_size=args.batch_size, shuffle=False, pin_memory=True, num_workers=args.num_workers,
+    )
 
-    log = pd.DataFrame(index=[], columns=[
-        'epoch', 'lr', 'loss', 'iou', 'val_loss', 'val_iou',
-        'dice1', 'dice2', 'dice3', 'dice_mean',
-        'roi_valid', 'roi_mask_mean', 'roi_mask_max'
-    ])
+    columns = ['epoch', 'lr', 'loss', 'iou', 'val_loss', 'val_iou', 'dice1', 'dice2', 'dice3', 'dice_mean', 'vol_mean']
+    rows = []
+    best_dice, best_3d, trigger = 0.0, 0.0, 0
 
-    best_iou = 0
-    best_dice = 0
-    trigger = 0
     for epoch in range(args.epochs):
-        print('Epoch [%d/%d]' % (epoch, args.epochs))
+        print(f'Epoch [{epoch}/{args.epochs}]')
+        train_log = train(args, train_loader, model, ema, optimizer, cls_weights, epoch, device)
+        eval_model = ema.ema if epoch >= args.warmup_epochs else model
+        val_log = validate(val_loader, val_case_indices, len(unique_cids), eval_model, cls_weights, device)
 
-        # train for one epoch
-        train_log = train(args, train_loader, model, criterion, optimizer, epoch)
-        # evaluate on validation set
-        val_log = validate(args, val_loader, model, criterion, epoch)
+        print(
+            f"lr {train_log['lr']:.6f} - loss {train_log['loss']:.4f} - iou {train_log['iou']:.4f} "
+            f"- val_loss {val_log['loss']:.4f} - dice1 {val_log['dice1']:.4f} - dice2 {val_log['dice2']:.4f} "
+            f"- dice3 {val_log['dice3']:.4f} - dice_mean {val_log['dice_mean']:.4f} - 3d_mean {val_log['vol_mean']:.4f}"
+        )
 
-        print('loss %.4f - iou %.4f - val_loss %.4f - val_iou %.4f - dice1 %.4f - dice2 %.4f - dice3 %.4f - dice_mean %.4f'
-              % (train_log['loss'], train_log['iou'], val_log['loss'], val_log['iou'], val_log['dice1'], val_log['dice2'], val_log['dice3'], val_log['dice_mean']))
-        # 如果取消验证部分使用下面保存训练中的loss iou变换
-        # print('loss %.4f - iou %.4f '
-        #       % (train_log['loss'], train_log['iou']))
-        # tmp = pd.Series([
-        #     epoch,
-        #     args.lr,
-        #     train_log['loss'],
-        #     train_log['iou'],
-        # ], index=['epoch', 'lr', 'loss', 'iou'])
-        tmp = pd.Series([
-            epoch,
-            args.lr,
-            train_log['loss'],
-            train_log['iou'],
-            val_log['loss'],
-            val_log['iou'],
-            val_log['dice1'],
-            val_log['dice2'],
-            val_log['dice3'],
-            val_log['dice_mean'],
-            val_log.get('roi_valid', np.nan),
-            val_log.get('roi_mask_mean', np.nan),
-            val_log.get('roi_mask_max', np.nan),
-        ], index=['epoch', 'lr', 'loss', 'iou', 'val_loss', 'val_iou', 'dice1', 'dice2', 'dice3', 'dice_mean',
-                  'roi_valid', 'roi_mask_mean', 'roi_mask_max'])
-        log = pd.concat([log, pd.DataFrame([tmp])], ignore_index=True)
-        log.to_csv('checkpoint/%s/log.csv' % args.Model, index=False)
+        rows.append({
+            'epoch': epoch, 'lr': train_log['lr'], 'loss': train_log['loss'], 'iou': train_log['iou'],
+            'val_loss': val_log['loss'], 'val_iou': val_log['iou'],
+            'dice1': val_log['dice1'], 'dice2': val_log['dice2'], 'dice3': val_log['dice3'],
+            'dice_mean': val_log['dice_mean'], 'vol_mean': val_log['vol_mean'],
+        })
+        pd.DataFrame(rows, columns=columns).to_csv(f'{ckpt_dir}/log.csv', index=False)
 
         trigger += 1
-
         if val_log['dice_mean'] > best_dice:
-            torch.save(model.state_dict(), 'checkpoint/%s/modelbest.pth' % args.Model)
             best_dice = val_log['dice_mean']
-            print("=> saved best model")
+            torch.save(eval_model.state_dict(), best_ckpt)
+            print('=> saved best model (slice)')
             trigger = 0
-        if not args.early_stop is None:
-            if trigger >= args.early_stop:
-                print("=> early stopping")
-                break
+        if val_log['vol_mean'] > best_3d:
+            best_3d = val_log['vol_mean']
+            torch.save(eval_model.state_dict(), f'{ckpt_dir}/modelbest_3d.pth')
+            print('=> saved best model (3D)')
+
+        if args.early_stop is not None and trigger >= args.early_stop:
+            print('=> early stopping')
+            break
 
         torch.cuda.empty_cache()
 
